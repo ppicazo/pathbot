@@ -21,6 +21,7 @@ from meshcore import EventType, MeshCore
 class MeshConfig:
     serial_port: Optional[str] = None
     default_channel: Optional[int] = None
+    listen_channel_name: Optional[str] = None
     tcp_host: Optional[str] = None
     tcp_port: Optional[int] = None
     db_path: str = "mesh_messages.db"
@@ -38,6 +39,7 @@ class MeshAutoResponder:
         self._db: Optional[sqlite3.Connection] = None
         self._db_lock = asyncio.Lock()
         self._last_pubkey: Optional[str] = None
+        self._listen_channel_idx: Optional[int] = None
         self._reconnect_lock = asyncio.Lock()
         self._next_reconnect_delay = 2.0
 
@@ -45,6 +47,8 @@ class MeshAutoResponder:
         self.mesh = await self._connect_meshcore()
         if self.mesh is None:
             raise RuntimeError("Failed to connect to MeshCore companion.")
+
+        await self._resolve_listen_channel_idx()
 
         self._init_db()
         self._subscribe()
@@ -59,6 +63,49 @@ class MeshAutoResponder:
 
     def request_stop(self) -> None:
         self._stop_event.set()
+
+    async def fetch_channels(self) -> list[tuple[int, str]]:
+        """Query channel slots from the companion and return (idx, name) pairs."""
+        if self.mesh is None:
+            raise RuntimeError("MeshCore not connected")
+
+        info = await self.mesh.commands.send_device_query()
+        if getattr(info, "type", None) == EventType.ERROR:
+            reason = getattr(info, "payload", {}).get("reason") if getattr(info, "payload", None) else None
+            raise RuntimeError(f"failed to query device info: {reason}")
+
+        payload = getattr(info, "payload", {}) or {}
+        max_channels = int(payload.get("max_channels", 0) or 0)
+        channels: list[tuple[int, str]] = []
+
+        for idx in range(max_channels):
+            evt = await self.mesh.commands.get_channel(idx)
+            if getattr(evt, "type", None) == EventType.ERROR:
+                continue
+            ch_payload = getattr(evt, "payload", {}) or {}
+            name = (ch_payload.get("channel_name") or "").strip()
+            if name:
+                channels.append((idx, name))
+
+        return channels
+
+    async def _resolve_listen_channel_idx(self) -> None:
+        if self.mesh is None:
+            raise RuntimeError("MeshCore not connected")
+        if not self.config.listen_channel_name:
+            raise RuntimeError("listen_channel_name is not set")
+
+        target = _canonical_channel_name(self.config.listen_channel_name)
+        channels = await self.fetch_channels()
+
+        for idx, name in channels:
+            if _canonical_channel_name(name) == target:
+                self._listen_channel_idx = idx
+                logging.info("resolved listen channel %r to index %s", self.config.listen_channel_name, idx)
+                return
+
+        known = ", ".join(f"[{idx}] {name}" for idx, name in channels) or "none"
+        raise RuntimeError(f"channel {self.config.listen_channel_name!r} not found; available channels: {known}")
 
     def _subscribe(self) -> None:
         if self.mesh is None:
@@ -127,8 +174,13 @@ class MeshAutoResponder:
             getattr(event, "payload", None),
         )
         
-        if channel != 1:
-            logging.info("ignored message from channel %s (not channel 1)", channel)
+        if channel != self._listen_channel_idx:
+            logging.info(
+                "ignored message from channel %s (listening on channel index %s name=%r)",
+                channel,
+                self._listen_channel_idx,
+                self.config.listen_channel_name,
+            )
             return
 
         if _is_path_request(message_body):
@@ -203,7 +255,7 @@ class MeshAutoResponder:
         sender = _first_present(event, ["pubkey_prefix", "sender", "sender_id", "from_id", "src"])
         if sender:
             self._last_pubkey = str(sender)
-        if channel == 1:
+        if channel == self._listen_channel_idx:
             await self._log_to_db(EventType.RX_LOG_DATA, sender, None, None, getattr(event, "payload", None))
 
     async def _periodic_debug(self) -> None:
@@ -274,6 +326,16 @@ class MeshAutoResponder:
             if self.mesh is None:
                 self._next_reconnect_delay = min(self._next_reconnect_delay * 2.0, 60.0)
                 logging.error("Reconnection attempt failed; retry backoff now %.1fs", self._next_reconnect_delay)
+                return
+
+            try:
+                await self._resolve_listen_channel_idx()
+            except Exception as exc:
+                logging.error("Reconnection channel resolution failed: %s", exc)
+                with suppress(Exception):
+                    await self.mesh.disconnect()
+                self.mesh = None
+                self._next_reconnect_delay = min(self._next_reconnect_delay * 2.0, 60.0)
                 return
 
             self._next_reconnect_delay = 2.0
@@ -418,6 +480,10 @@ def _valid_host(value: str) -> str:
     return host
 
 
+def _canonical_channel_name(value: str) -> str:
+    return value.strip().lstrip("#").lower()
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [%(levelname)s] %(message)s")
     root_logger = logging.getLogger()
@@ -460,28 +526,66 @@ async def main() -> None:
         default=int(os.getenv("MESHCORE_DEFAULT_CHANNEL")) if os.getenv("MESHCORE_DEFAULT_CHANNEL") else None,
     )
     parser.add_argument(
+        "--channel-name",
+        type=str,
+        help="Channel name to listen on (example: #test). Required unless --list-channels is used.",
+        default=os.getenv("MESHCORE_CHANNEL_NAME"),
+    )
+    parser.add_argument(
         "--db",
         type=str,
         help="Path to SQLite database for logging messages.",
         default=os.getenv("MESHCORE_DB_PATH") or "mesh_messages.db",
     )
+    parser.add_argument(
+        "--list-channels",
+        action="store_true",
+        help="Print configured channels from the companion and exit.",
+    )
     args = parser.parse_args()
+
+    if not args.list_channels and not args.channel_name:
+        parser.error("--channel-name is required unless --list-channels is used")
 
     serial_port = args.port
     tcp_host = args.host
     tcp_port = args.tcp_port
     default_channel = args.channel
+    listen_channel_name = args.channel_name
     db_path = args.db
 
     responder = MeshAutoResponder(
         MeshConfig(
             serial_port=serial_port,
             default_channel=default_channel,
+            listen_channel_name=listen_channel_name,
             tcp_host=tcp_host,
             tcp_port=tcp_port,
             db_path=db_path,
         )
     )
+
+    if args.list_channels:
+        mc: Optional[MeshCore] = None
+        try:
+            mc = await responder._connect_meshcore()
+            if mc is None:
+                logging.error("Failed to connect to MeshCore companion")
+                return
+            responder.mesh = mc
+            channels = await responder.fetch_channels()
+            if not channels:
+                print("No configured channels found (or none readable).")
+                return
+            print("Configured channels:")
+            for idx, name in channels:
+                print(f"[{idx}] {name}")
+            return
+        finally:
+            if mc is not None:
+                with suppress(Exception):
+                    await mc.disconnect()
+
     _install_signal_handlers(responder.request_stop)
 
     try:
